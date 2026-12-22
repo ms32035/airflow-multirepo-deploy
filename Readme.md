@@ -76,3 +76,30 @@ While you should configure the Git authentication specific to your environment,
 the plugin supports multiple SSH keys (like GitHub deployment keys) out of the box.
 For a given repo , simply store the SSH key in a file `<repo_folder_name>.key`
 in the parent folder of the repo.
+
+## Development
+
+### Python tests
+
+Requires [uv](https://docs.astral.sh/uv/) and git. From the repository root:
+
+```bash
+uv venv --python 3.13
+source .venv/bin/activate
+uv pip install -r pyproject.toml --group test
+python -m pytest
+```
+
+This installs only the dependencies. Installing the package itself would also build the UI.
+Later runs need just the `source` and `python -m pytest` lines.
+
+### UI tests
+
+Requires Node.js 22.12+ and [pnpm](https://pnpm.io/).
+
+```bash
+cd src/airflow_multirepo_deploy/ui
+pnpm install
+pnpm test
+pnpm lint
+```

@@ -36,3 +36,21 @@ jobs:
       - name: Test
         run: pnpm test
         working-directory: src/airflow_multirepo_deploy/ui
+
+  test-python:
+    name: Test Python
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+      # Install dependencies only: building the package would also build the UI
+      - name: Install dependencies
+        run: uv pip install -r pyproject.toml --group test
+      - name: Test
+        run: pytest

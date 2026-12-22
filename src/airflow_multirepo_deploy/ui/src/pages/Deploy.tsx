@@ -229,20 +229,7 @@ export const Deploy = () => {
               {repo.folder}
             </Heading>
 
-
-        {/* Cleanup Messages */}
-        {cleanupResponse?.success && cleanupResponse?.message && (
-          <Box p={4} bg="green.50" color="green.800" borderRadius="md" border="1px" borderColor="green.200">
-            <Text>{cleanupResponse.message}</Text>
-          </Box>
-        )}
-
-        {cleanupResponse?.error && (
-          <Box p={4} bg="red.50" color="red.800" borderRadius="md" border="1px" borderColor="red.200">
-            <Text fontWeight="bold">Branch cleanup failed:</Text>
-            <Text fontSize="sm" mt={1}>{cleanupResponse.error}</Text>
-          </Box>
-        )}</HStack>
+          </HStack>
           <Button
             onClick={() => setColorMode(colorMode === "dark" ? "light" : "dark")}
             size="sm"

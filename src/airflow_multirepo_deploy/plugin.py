@@ -3,6 +3,7 @@ import importlib
 import logging
 import mimetypes
 import os
+import shlex
 import stat
 import time
 import traceback
@@ -16,11 +17,11 @@ import jwt
 import requests
 from airflow.api_fastapi.app import get_auth_manager
 from airflow.configuration import conf
-from airflow.plugins_manager import AirflowPlugin, FastAPIAppDict
+from airflow.plugins_manager import AirflowPlugin, FastAPIAppDict, ReactAppDict
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from git import GitCommandError, Repo
-from git.exc import InvalidGitRepositoryError
+from git.exc import InvalidGitRepositoryError, NoSuchPathError
 from starlette.staticfiles import StaticFiles
 
 mimetypes.add_type("application/javascript", ".cjs")
@@ -132,6 +133,23 @@ class RepoMeta:
         )
 
 
+class InvalidFolderNameError(ValueError):
+    """Folder name that does not point directly inside the DAGs folder"""
+
+
+def _repo_path(folder: str) -> Path:
+    """Path of a repository folder, which must be a direct child of the DAGs folder"""
+    if folder in ("", ".", "..", ".git") or "/" in folder or "\\" in folder:
+        raise InvalidFolderNameError(f"Invalid folder name: {folder!r}")
+    return Path(DAGS_FOLDER).joinpath(folder)
+
+
+def _allowed_branches() -> list[str] | None:
+    """Branches that may be deployed, or None if there is no restriction"""
+    allowed = conf.get("multirepo_deploy", "allowed_branches", fallback=None)
+    return [branch.strip() for branch in allowed.split(",")] if allowed else None
+
+
 def get_post_hook():
     callable_name = conf.get("multirepo_deploy", "post_hook", fallback=None)
     if not callable_name:
@@ -158,7 +176,7 @@ def _git_env(dags_folder, folder: str) -> dict:
     # SSH key stored as a file: {dags_folder}/{folder}.key
     git_identity_file = Path(dags_folder).joinpath(f"{folder}.key")
     if git_identity_file.exists():
-        env["GIT_SSH_COMMAND"] = f"ssh -i {git_identity_file} -o StrictHostKeyChecking=no"
+        env["GIT_SSH_COMMAND"] = f"ssh -i {shlex.quote(str(git_identity_file))} -o StrictHostKeyChecking=no"
 
     # GitHub App token via ASKPASS (works in non-interactive / containerised envs)
     github_marker = Path(dags_folder).joinpath(f"{folder}.github")
@@ -192,7 +210,7 @@ def _repo_meta_to_dict(repo_meta: RepoMeta) -> dict:
 def _load_repo(path, folder) -> RepoMeta | bool:
     try:
         return RepoMeta.from_repo(Repo(path), folder)
-    except InvalidGitRepositoryError:
+    except (InvalidGitRepositoryError, NoSuchPathError):
         return False
 
 
@@ -221,6 +239,13 @@ _SSH_KEY_UPLOAD: UploadFile = File(...)
 
 
 app = FastAPI()
+
+
+@app.exception_handler(InvalidFolderNameError)
+async def invalid_folder_name(request: Request, exc: InvalidFolderNameError):
+    return JSONResponse({"error": str(exc), "repo": None}, status_code=400)
+
+
 app.mount(
     "/multirepo-deploy-ui",
     StaticFiles(directory=REACT_APP_DIR, html=True),
@@ -257,7 +282,7 @@ async def list_repos_api():
 
 @app.get("/api/status/{folder:path}", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
 async def repo_status_api(folder: str):
-    repo_meta = _load_repo(Path(DAGS_FOLDER).joinpath(folder), folder)
+    repo_meta = _load_repo(_repo_path(folder), folder)
     if not repo_meta:
         return JSONResponse({"error": "Repository not found"}, status_code=404)
 
@@ -272,9 +297,9 @@ async def repo_status_api(folder: str):
             errors.append(str(gexc))
 
     # Get allowed branches
-    allowed_branches = conf.get("multirepo_deploy", "allowed_branches", fallback=None)
-    if allowed_branches:
-        branch_choices = [brn for brn in repo_meta.remote_branches if brn in allowed_branches.split(",")]
+    allowed_branches = _allowed_branches()
+    if allowed_branches is not None:
+        branch_choices = [brn for brn in repo_meta.remote_branches if brn in allowed_branches]
     else:
         branch_choices = repo_meta.remote_branches
 
@@ -299,11 +324,19 @@ async def repo_status_api(folder: str):
 
 @app.post("/deploy/{folder:path}", dependencies=[Depends(_check_auth)])
 async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
-    repo = Repo(path=Path(DAGS_FOLDER).joinpath(folder))
+    folder_path = _repo_path(folder)
     new_branch = branches
+
+    allowed_branches = _allowed_branches()
+    if allowed_branches is not None and new_branch not in allowed_branches:
+        return JSONResponse({"error": f"Branch {new_branch} is not allowed", "repo": None}, status_code=403)
+
+    try:
+        repo = Repo(path=folder_path)
+    except (InvalidGitRepositoryError, NoSuchPathError):
+        return JSONResponse({"error": "Repository not found", "repo": None}, status_code=404)
     new_local_branch = "/".join(new_branch.split("/")[1:])
     git_env = _git_env(DAGS_FOLDER, folder)
-    folder_path = Path(DAGS_FOLDER).joinpath(folder)
 
     try:
         repo.git.checkout(new_local_branch, env=git_env)
@@ -504,7 +537,7 @@ async def add_repo_ssh(
     ssh_key: UploadFile = _SSH_KEY_UPLOAD,
 ):
     """Add a repository using SSH authentication"""
-    folder_path = Path(DAGS_FOLDER).joinpath(folder_name)
+    folder_path = _repo_path(folder_name)
     key_path = Path(DAGS_FOLDER).joinpath(f"{folder_name}.key")
     try:
         if folder_path.exists():
@@ -514,7 +547,7 @@ async def add_repo_ssh(
         key_path.write_bytes(key_content)
         key_path.chmod(0o600)
 
-        git_env = {"GIT_SSH_COMMAND": f"ssh -i {key_path} -o StrictHostKeyChecking=no"}
+        git_env = {"GIT_SSH_COMMAND": f"ssh -i {shlex.quote(str(key_path))} -o StrictHostKeyChecking=no"}
         Repo.clone_from(repo_url, folder_path, env=git_env)
 
         return JSONResponse({"success": f"Repository {folder_name} cloned successfully"})
@@ -540,10 +573,9 @@ async def add_repo_ssh(
 @app.post("/api/repos/add-github", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
 async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Form(...)):
     """Add a repository using GitHub App authentication"""
-    folder_path = None
+    folder_path = _repo_path(folder_name)
     github_marker = None
     try:
-        folder_path = Path(DAGS_FOLDER).joinpath(folder_name)
         github_marker = Path(DAGS_FOLDER).joinpath(f"{folder_name}.github")
 
         # Check if folder already exists
@@ -570,7 +602,7 @@ async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Fo
     except Exception as exc:
         # Clean up on failure
         log.exception("Failed to add repository %s from GitHub", folder_name)
-        if folder_path and folder_path.exists():
+        if folder_path.exists():
             import shutil
 
             shutil.rmtree(folder_path)
@@ -582,8 +614,8 @@ async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Fo
 @app.post("/api/cleanup-branches/{folder:path}", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
 async def cleanup_branches(folder: str):
     """Remove all local branches except the currently active one"""
+    repo_path = _repo_path(folder)
     try:
-        repo_path = Path(DAGS_FOLDER).joinpath(folder)
         repo = Repo(repo_path)
 
         if not repo.head.is_detached:
@@ -607,7 +639,7 @@ async def cleanup_branches(folder: str):
             }
         else:
             return JSONResponse({"error": "Repository is in detached HEAD state"}, status_code=400)
-    except InvalidGitRepositoryError:
+    except (InvalidGitRepositoryError, NoSuchPathError):
         return JSONResponse({"error": "Not a valid git repository"}, status_code=404)
     except Exception as exc:
         log.exception("Failed to clean up branches for %s", folder)
@@ -618,10 +650,10 @@ class AirflowMultiRepoDeploymentPlugin(AirflowPlugin):
     name = "multirepo_deploy_plugin"
     fastapi_apps: ClassVar[list] = [FastAPIAppDict(app=app, url_prefix=f"/{URL_PREFIX}", name="MultiRepo Deployment")]
     react_apps: ClassVar[list] = [
-        {
-            "name": "Deployments",
-            "url_route": URL_PREFIX,
-            "bundle_url": f"/{URL_PREFIX}/multirepo-deploy-ui/main.umd.cjs",
-            "destination": "nav",
-        }
+        ReactAppDict(
+            name="Deployments",
+            url_route=URL_PREFIX,
+            bundle_url=f"/{URL_PREFIX}/multirepo-deploy-ui/main.umd.cjs",
+            destination="nav",
+        )
     ]
