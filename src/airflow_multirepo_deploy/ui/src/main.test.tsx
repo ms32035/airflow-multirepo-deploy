@@ -1,3 +1,4 @@
+import { createSystem, defaultConfig } from "@chakra-ui/react";
 import { act, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
@@ -21,5 +22,23 @@ describe("routing", () => {
     });
 
     expect(await screen.findByRole("heading", { name: "demo" })).toBeInTheDocument();
+  });
+});
+
+describe("theming", () => {
+  it("uses the Chakra system exposed by Airflow", async () => {
+    const hostSystem = createSystem(defaultConfig, {
+      theme: { tokens: { colors: { brand: { "500": { value: "oklch(0.637 0.237 100)" } } } } },
+    });
+
+    Reflect.set(globalThis, "ChakraUISystem", hostSystem);
+    mockApi(replies);
+    render(<PluginComponent />);
+    await screen.findByRole("heading", { name: "Repositories" });
+
+    const css = [...document.querySelectorAll("style")].map((style) => style.textContent).join("");
+
+    expect(css).toContain("oklch(0.637 0.237 100)");
+    Reflect.deleteProperty(globalThis, "ChakraUISystem");
   });
 });
