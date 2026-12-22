@@ -318,7 +318,9 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
         if post_hook:
             resp = post_hook(folder_path)
             if isawaitable(resp):
-                await resp
+                output = await resp
+            else:
+                output = resp
     except Exception as exc:
         # Post hook failed — git reset already applied, return updated repo state
         repo_meta = _load_repo(folder_path, folder)
@@ -329,7 +331,11 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
 
     repo_meta = _load_repo(folder_path, folder)
     return JSONResponse(
-        {"success": "Deployment successful", "repo": _repo_meta_to_dict(repo_meta) if repo_meta else None}
+        {
+            "success": "Deployment successful",
+            "repo": _repo_meta_to_dict(repo_meta) if repo_meta else None,
+            "output": str(output) if post_hook else None,
+        }
     )
 
 
