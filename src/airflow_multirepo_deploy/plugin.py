@@ -1,20 +1,22 @@
 import base64
 import importlib
+import logging
 import mimetypes
 import os
 import stat
 import time
 import traceback
-from inspect import isawaitable
 from dataclasses import dataclass
 from datetime import datetime
+from inspect import isawaitable
 from pathlib import Path
+from typing import ClassVar
 
 import jwt
 import requests
 from airflow.api_fastapi.app import get_auth_manager
 from airflow.configuration import conf
-from airflow.plugins_manager import AirflowPlugin
+from airflow.plugins_manager import AirflowPlugin, FastAPIAppDict
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from git import GitCommandError, Repo
@@ -24,6 +26,8 @@ from starlette.staticfiles import StaticFiles
 mimetypes.add_type("application/javascript", ".cjs")
 
 RESOURCE_NAME = "multirepo-deploy"
+
+log = logging.getLogger(__name__)
 
 
 async def _check_auth(request: Request):
@@ -165,7 +169,8 @@ def _git_env(dags_folder, folder: str) -> dict:
             env["GIT_USERNAME"] = "x-access-token"
             env["GIT_TERMINAL_PROMPT"] = "0"
         except Exception:
-            pass  # git operation will fail with a meaningful error
+            # git operation will fail with a meaningful error
+            log.exception("Failed to set up GitHub App authentication for %s", folder)
 
     return env
 
@@ -192,16 +197,11 @@ def _load_repo(path, folder) -> RepoMeta | bool:
 
 
 class _GitHubTokenCache:
-    """Singleton cache for the GitHub App installation access token"""
+    """Cache for the GitHub App installation access token"""
 
-    _instance: "_GitHubTokenCache | None" = None
-
-    def __new__(cls) -> "_GitHubTokenCache":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._token = None
-            cls._instance._expires_at = 0
-        return cls._instance
+    def __init__(self) -> None:
+        self._token: str | None = None
+        self._expires_at = 0
 
     def get(self, buffer_secs: int = 300) -> str | None:
         now = int(time.time())
@@ -309,7 +309,8 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
         repo.git.checkout(new_local_branch, env=git_env)
         repo.remotes.origin.fetch(env=git_env)
         repo.git.reset("--hard", f"origin/{new_local_branch}", env=git_env)
-    except (GitCommandError, Exception) as exc:
+    except Exception as exc:
+        log.exception("Git deployment failed for %s", folder)
         # Git failed — local repo state is unchanged, no repo update needed
         return JSONResponse({"error": traceback.format_exception(exc), "repo": None}, status_code=400)
 
@@ -323,6 +324,7 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
                 output = resp
     except Exception as exc:
         # Post hook failed — git reset already applied, return updated repo state
+        log.exception("Post hook failed for %s", folder)
         repo_meta = _load_repo(folder_path, folder)
         return JSONResponse(
             {"error": traceback.format_exception(exc), "repo": _repo_meta_to_dict(repo_meta) if repo_meta else None},
@@ -380,8 +382,8 @@ def _get_github_app_token():
         f"https://api.github.com/app/installations/{GH_APP_INSTALLATION_ID}/access_tokens", headers=headers
     )
 
-    if response.status_code != 201:  # noqa: PLR2004
-        raise Exception(f"Failed to get installation token (status {response.status_code}): {response.text}")
+    if response.status_code != 201:
+        raise RuntimeError(f"Failed to get installation token (status {response.status_code}): {response.text}")
 
     token_data = response.json()
     token = token_data["token"]
@@ -389,7 +391,7 @@ def _get_github_app_token():
 
     # Parse expiry time or default to 1 hour from now
     if expires_at_str:
-        expires_at = int(datetime.fromisoformat(expires_at_str.replace("Z", "+00:00")).timestamp())
+        expires_at = int(datetime.fromisoformat(expires_at_str).timestamp())
     else:
         expires_at = now + 3600  # 1 hour default
 
@@ -416,7 +418,7 @@ async def github_available():
 
 
 @app.get("/api/repos/github-list", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
-async def list_github_repos():
+def list_github_repos():
     """List GitHub repos accessible to the app that aren't already cloned"""
     try:
         token = _get_github_app_token()
@@ -443,7 +445,7 @@ async def list_github_repos():
                 params={"per_page": per_page, "page": page},
             )
 
-            if response.status_code != 200:  # noqa: PLR2004
+            if response.status_code != 200:
                 error_msg = f"Failed to list repositories (status {response.status_code}): {response.text}"
                 return JSONResponse({"error": error_msg}, status_code=response.status_code)
 
@@ -486,12 +488,13 @@ async def list_github_repos():
 
     except ValueError as exc:
         # Configuration error
-        return JSONResponse({"error": f"Configuration error: {str(exc)}"}, status_code=500)
+        return JSONResponse({"error": f"Configuration error: {exc!s}"}, status_code=500)
     except FileNotFoundError as exc:
         # Private key file not found
-        return JSONResponse({"error": f"Private key file error: {str(exc)}"}, status_code=500)
+        return JSONResponse({"error": f"Private key file error: {exc!s}"}, status_code=500)
     except Exception as exc:
-        return JSONResponse({"error": f"Unexpected error: {str(exc)}"}, status_code=500)
+        log.exception("Failed to list GitHub repositories")
+        return JSONResponse({"error": f"Unexpected error: {exc!s}"}, status_code=500)
 
 
 @app.post("/api/repos/add-ssh", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
@@ -524,6 +527,7 @@ async def add_repo_ssh(
             key_path.unlink()
         return JSONResponse({"error": str(exc)}, status_code=400)
     except Exception as exc:
+        log.exception("Failed to add repository %s over SSH", folder_name)
         if folder_path.exists():
             import shutil
 
@@ -565,6 +569,7 @@ async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Fo
 
     except Exception as exc:
         # Clean up on failure
+        log.exception("Failed to add repository %s from GitHub", folder_name)
         if folder_path and folder_path.exists():
             import shutil
 
@@ -592,7 +597,7 @@ async def cleanup_branches(folder: str):
                         repo.delete_head(branch, force=True)
                         branches_deleted.append(branch.name)
                     except GitCommandError as exc:
-                        errors.append(f"Failed to delete {branch.name}: {str(exc)}")
+                        errors.append(f"Failed to delete {branch.name}: {exc!s}")
 
             return {
                 "success": True,
@@ -605,13 +610,14 @@ async def cleanup_branches(folder: str):
     except InvalidGitRepositoryError:
         return JSONResponse({"error": "Not a valid git repository"}, status_code=404)
     except Exception as exc:
+        log.exception("Failed to clean up branches for %s", folder)
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 class AirflowMultiRepoDeploymentPlugin(AirflowPlugin):
     name = "multirepo_deploy_plugin"
-    fastapi_apps = [{"app": app, "url_prefix": f"/{URL_PREFIX}", "name": "MultiRepo Deployment"}]
-    react_apps = [
+    fastapi_apps: ClassVar[list] = [FastAPIAppDict(app=app, url_prefix=f"/{URL_PREFIX}", name="MultiRepo Deployment")]
+    react_apps: ClassVar[list] = [
         {
             "name": "Deployments",
             "url_route": URL_PREFIX,

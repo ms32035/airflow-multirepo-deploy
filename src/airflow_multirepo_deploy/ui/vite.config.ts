@@ -19,8 +19,8 @@ export default defineConfig(({ command }) => {
             formats: ["umd"],
             name: "AirflowPlugin",
           },
-          rollupOptions: {
-            external: ["react", "react-dom"],
+          rolldownOptions: {
+            external: ["react", "react-dom", "react/jsx-runtime"],
             output: {
               globals: {
                 react: "React",

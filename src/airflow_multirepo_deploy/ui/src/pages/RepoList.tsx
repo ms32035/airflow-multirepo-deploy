@@ -27,6 +27,11 @@ interface ReposResponse {
   repos: Repository[];
 }
 
+// Assign the hash rather than a "#..." URL: Airflow sets <base href>, so a URL would resolve against the root.
+const setHash = (hash: string) => {
+  window.location.hash = hash;
+};
+
 export const RepoList = () => {
   const { colorMode, setColorMode } = useColorMode();
   const [repos, setRepos] = useState<Repository[]>([]);
@@ -34,21 +39,21 @@ export const RepoList = () => {
   const [error, setError] = useState<string | null>(null);
   const [isAddRepoModalOpen, setIsAddRepoModalOpen] = useState(false);
 
-  const fetchRepos = async () => {
-    setLoading(true);
-    try {
-      const response = await fetch("/deployment/api/repos");
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      const data: ReposResponse = await response.json();
-      setRepos(data.repos);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "An error occurred while fetching repositories");
-    } finally {
-      setLoading(false);
-    }
-  };
+  const fetchRepos = () =>
+    fetch("/deployment/api/repos")
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        const data: ReposResponse = await response.json();
+        setRepos(data.repos);
+      })
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : "An error occurred while fetching repositories");
+      })
+      .finally(() => {
+        setLoading(false);
+      });
 
   useEffect(() => {
     fetchRepos();
@@ -57,7 +62,7 @@ export const RepoList = () => {
   const handleRepoDetails = (folder: string) => {
     // Use hash navigation so the hosting server always serves the same index page
     // and the client-side app handles the route.
-    window.location.hash = `/status/${folder}`;
+    setHash(`/status/${folder}`);
     // Notify listeners
     window.dispatchEvent(new HashChangeEvent("hashchange"));
   };
@@ -241,7 +246,10 @@ export const RepoList = () => {
       <AddRepoModal
         isOpen={isAddRepoModalOpen}
         onClose={() => setIsAddRepoModalOpen(false)}
-        onSuccess={fetchRepos}
+        onSuccess={() => {
+          setLoading(true);
+          fetchRepos();
+        }}
       />
     </Box>
   );

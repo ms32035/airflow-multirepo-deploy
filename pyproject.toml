@@ -8,13 +8,13 @@ dynamic = ["version"]
 description = "Apache Airflow plugin for managing multi-repository DAG deployments"
 readme = "Readme.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
-    "apache-airflow-core>=3.0.0",
-    "GitPython>=3.1.46",
-    "PyJWT>=2.10.1",
-    "cryptography>=45.0.0",
-    "requests>=2.31.0",
+    "apache-airflow-core>=3.4.0",
+    "GitPython>=3.2.1",
+    "PyJWT>=2.15.1",
+    "cryptography>=50.0.2",
+    "requests>=2.34.2",
 ]
 
 [project.entry-points."airflow.plugins"]

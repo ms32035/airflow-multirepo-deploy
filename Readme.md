@@ -20,6 +20,8 @@ and multiple teams deploy their DAGs from separate repos.
 
 ## Installation
 
+Requires Airflow 3.4+ and Python 3.11+.
+
 ```
 pip install apache-airflow-multirepo-deploy
 ```
