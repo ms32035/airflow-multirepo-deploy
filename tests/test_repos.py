@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from conftest import commit
 from git import Repo
@@ -14,10 +16,26 @@ def test_list_repos_sorted_and_skips_plain_folders(client, dags, origin):
     repos = client.get("/api/repos").json()["repos"]
 
     assert [r["folder"] for r in repos] == ["Alpha", "zeta"]
+    assert set(repos[0]) == {"folder", "active_branch", "committed_date_str", "sha", "author"}
     assert repos[0]["active_branch"] == "main"
-    assert repos[0]["commit_message"] == "main commit"
     assert repos[0]["author"] == "Test User"
-    assert repos[0]["remote_branches"] == ["origin/feature", "origin/main"]
+
+
+def test_list_repos_with_detached_head(client, demo):
+    demo.git.checkout(demo.head.commit.hexsha)
+
+    repo = client.get("/api/repos").json()["repos"][0]
+
+    assert repo["active_branch"] is None
+    assert repo["sha"] == demo.head.commit.hexsha
+
+
+def test_list_repos_without_commits(client, dags):
+    Repo.init(dags / "empty", initial_branch="main")
+
+    assert client.get("/api/repos").json()["repos"] == [
+        {"folder": "empty", "active_branch": "main", "committed_date_str": None, "sha": None, "author": None}
+    ]
 
 
 def test_repo_without_commits(dags):
@@ -152,6 +170,20 @@ def test_deploy_runs_post_hook(client, demo, monkeypatch, hook, output):
     monkeypatch.setenv("AIRFLOW__MULTIREPO_DEPLOY__POST_HOOK", f"{__name__}.{hook}")
 
     assert client.post("/deploy/demo", data={"branches": "origin/main"}).json()["output"] == output
+
+
+def loop_probe_hook(path):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return "off the event loop"
+    return "on the event loop"
+
+
+def test_deploy_runs_sync_post_hook_off_the_event_loop(client, demo, monkeypatch):
+    monkeypatch.setenv("AIRFLOW__MULTIREPO_DEPLOY__POST_HOOK", f"{__name__}.loop_probe_hook")
+
+    assert client.post("/deploy/demo", data={"branches": "origin/main"}).json()["output"] == "off the event loop"
 
 
 def test_deploy_post_hook_failure_still_returns_repo(client, demo, monkeypatch):

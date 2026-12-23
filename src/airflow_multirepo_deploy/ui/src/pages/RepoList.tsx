@@ -17,10 +17,6 @@ interface Repository {
   committed_date_str: string | null;
   sha: string | null;
   author: string | null;
-  commit_message: string | null;
-  remotes: [string, string][];
-  local_branches: string[];
-  remote_branches: string[];
 }
 
 interface ReposResponse {

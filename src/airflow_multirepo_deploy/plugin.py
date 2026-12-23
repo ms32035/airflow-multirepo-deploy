@@ -19,6 +19,7 @@ from airflow.api_fastapi.app import get_auth_manager
 from airflow.configuration import conf
 from airflow.plugins_manager import AirflowPlugin, FastAPIAppDict, ReactAppDict
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from git import GitCommandError, Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
@@ -27,6 +28,8 @@ from starlette.staticfiles import StaticFiles
 mimetypes.add_type("application/javascript", ".cjs")
 
 RESOURCE_NAME = "multirepo-deploy"
+GITHUB_API_TIMEOUT_SECS = 30
+GIT_FETCH_TIMEOUT_SECS = 60
 
 log = logging.getLogger(__name__)
 
@@ -128,9 +131,11 @@ class RepoMeta:
 
     @property
     def committed_date_str(self):
-        return (
-            datetime.fromtimestamp(self.committed_date).strftime("%Y-%m-%d %H:%M:%S") if self.committed_date else None
-        )
+        return _format_committed_date(self.committed_date)
+
+
+def _format_committed_date(committed_date: int | None) -> str | None:
+    return datetime.fromtimestamp(committed_date).strftime("%Y-%m-%d %H:%M:%S") if committed_date else None
 
 
 class InvalidFolderNameError(ValueError):
@@ -214,6 +219,34 @@ def _load_repo(path, folder) -> RepoMeta | bool:
         return False
 
 
+def _repo_summary(path: Path) -> dict | None:
+    """What the repository list shows, read without touching remotes or refs; None if not a repository"""
+    try:
+        repo = Repo(path)
+    except (InvalidGitRepositoryError, NoSuchPathError):
+        return None
+
+    with repo:
+        try:
+            active_branch = repo.active_branch.name
+        except TypeError:
+            active_branch = None
+
+        try:
+            commit = repo.head.commit
+            sha, author, committed_date = commit.hexsha, commit.author.name, commit.committed_date
+        except ValueError:
+            sha = author = committed_date = None
+
+    return {
+        "folder": path.name,
+        "active_branch": active_branch,
+        "committed_date_str": _format_committed_date(committed_date),
+        "sha": sha,
+        "author": author,
+    }
+
+
 class _GitHubTokenCache:
     """Cache for the GitHub App installation access token"""
 
@@ -254,25 +287,13 @@ app.mount(
 
 
 @app.get("/api/repos", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
-async def list_repos_api():
+def list_repos_api():
     repos = []
     for f in Path(DAGS_FOLDER).iterdir():
         if f.is_dir() and f.name != ".git":
-            repo = _load_repo(f, f.name)
-            if repo:
-                repos.append(
-                    {
-                        "folder": repo.folder,
-                        "active_branch": repo.active_branch,
-                        "committed_date_str": repo.committed_date_str,
-                        "sha": repo.sha,
-                        "author": repo.author,
-                        "commit_message": repo.commit_message,
-                        "remotes": repo.remotes,
-                        "local_branches": repo.local_branches,
-                        "remote_branches": repo.remote_branches,
-                    }
-                )
+            summary = _repo_summary(f)
+            if summary:
+                repos.append(summary)
 
     # Sort repos alphabetically by folder name
     repos.sort(key=lambda r: r["folder"].lower())
@@ -281,7 +302,7 @@ async def list_repos_api():
 
 
 @app.get("/api/status/{folder:path}", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
-async def repo_status_api(folder: str):
+def repo_status_api(folder: str):
     repo_meta = _load_repo(_repo_path(folder), folder)
     if not repo_meta:
         return JSONResponse({"error": "Repository not found"}, status_code=404)
@@ -292,7 +313,7 @@ async def repo_status_api(folder: str):
     # Fetch remote changes
     for rem in repo_meta.repo.remotes:
         try:
-            rem.fetch(prune=True, env=git_env)
+            rem.fetch(prune=True, env=git_env, kill_after_timeout=GIT_FETCH_TIMEOUT_SECS)
         except GitCommandError as gexc:
             errors.append(str(gexc))
 
@@ -322,6 +343,17 @@ async def repo_status_api(folder: str):
     }
 
 
+def _checkout_branch(folder_path: Path, folder: str, remote_branch: str) -> None:
+    """Check out the local counterpart of a remote branch and reset it to the remote state"""
+    repo = Repo(path=folder_path)
+    local_branch = "/".join(remote_branch.split("/")[1:])
+    git_env = _git_env(DAGS_FOLDER, folder)
+
+    repo.git.checkout(local_branch, env=git_env)
+    repo.remotes.origin.fetch(env=git_env, kill_after_timeout=GIT_FETCH_TIMEOUT_SECS)
+    repo.git.reset("--hard", f"origin/{local_branch}", env=git_env)
+
+
 @app.post("/deploy/{folder:path}", dependencies=[Depends(_check_auth)])
 async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
     folder_path = _repo_path(folder)
@@ -332,16 +364,9 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
         return JSONResponse({"error": f"Branch {new_branch} is not allowed", "repo": None}, status_code=403)
 
     try:
-        repo = Repo(path=folder_path)
+        await run_in_threadpool(_checkout_branch, folder_path, folder, new_branch)
     except (InvalidGitRepositoryError, NoSuchPathError):
         return JSONResponse({"error": "Repository not found", "repo": None}, status_code=404)
-    new_local_branch = "/".join(new_branch.split("/")[1:])
-    git_env = _git_env(DAGS_FOLDER, folder)
-
-    try:
-        repo.git.checkout(new_local_branch, env=git_env)
-        repo.remotes.origin.fetch(env=git_env)
-        repo.git.reset("--hard", f"origin/{new_local_branch}", env=git_env)
     except Exception as exc:
         log.exception("Git deployment failed for %s", folder)
         # Git failed — local repo state is unchanged, no repo update needed
@@ -350,21 +375,19 @@ async def deploy_repo(request: Request, folder: str, branches: str = Form(...)):
     try:
         post_hook = get_post_hook()
         if post_hook:
-            resp = post_hook(folder_path)
-            if isawaitable(resp):
-                output = await resp
-            else:
-                output = resp
+            # An async hook only creates its coroutine in the thread; it is awaited here
+            resp = await run_in_threadpool(post_hook, folder_path)
+            output = await resp if isawaitable(resp) else resp
     except Exception as exc:
         # Post hook failed — git reset already applied, return updated repo state
         log.exception("Post hook failed for %s", folder)
-        repo_meta = _load_repo(folder_path, folder)
+        repo_meta = await run_in_threadpool(_load_repo, folder_path, folder)
         return JSONResponse(
             {"error": traceback.format_exception(exc), "repo": _repo_meta_to_dict(repo_meta) if repo_meta else None},
             status_code=400,
         )
 
-    repo_meta = _load_repo(folder_path, folder)
+    repo_meta = await run_in_threadpool(_load_repo, folder_path, folder)
     return JSONResponse(
         {
             "success": "Deployment successful",
@@ -412,7 +435,9 @@ def _get_github_app_token():
     }
 
     response = requests.post(
-        f"https://api.github.com/app/installations/{GH_APP_INSTALLATION_ID}/access_tokens", headers=headers
+        f"https://api.github.com/app/installations/{GH_APP_INSTALLATION_ID}/access_tokens",
+        headers=headers,
+        timeout=GITHUB_API_TIMEOUT_SECS,
     )
 
     if response.status_code != 201:
@@ -476,6 +501,7 @@ def list_github_repos():
                 "https://api.github.com/installation/repositories",
                 headers=headers,
                 params={"per_page": per_page, "page": page},
+                timeout=GITHUB_API_TIMEOUT_SECS,
             )
 
             if response.status_code != 200:
@@ -548,14 +574,14 @@ async def add_repo_ssh(
         key_path.chmod(0o600)
 
         git_env = {"GIT_SSH_COMMAND": f"ssh -i {shlex.quote(str(key_path))} -o StrictHostKeyChecking=no"}
-        Repo.clone_from(repo_url, folder_path, env=git_env)
+        await run_in_threadpool(Repo.clone_from, repo_url, folder_path, env=git_env)
 
         return JSONResponse({"success": f"Repository {folder_name} cloned successfully"})
     except GitCommandError as exc:
         if folder_path.exists():
             import shutil
 
-            shutil.rmtree(folder_path)
+            await run_in_threadpool(shutil.rmtree, folder_path)
         if key_path.exists():
             key_path.unlink()
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -564,14 +590,14 @@ async def add_repo_ssh(
         if folder_path.exists():
             import shutil
 
-            shutil.rmtree(folder_path)
+            await run_in_threadpool(shutil.rmtree, folder_path)
         if key_path.exists():
             key_path.unlink()
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 @app.post("/api/repos/add-github", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
-async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Form(...)):
+def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Form(...)):
     """Add a repository using GitHub App authentication"""
     folder_path = _repo_path(folder_name)
     github_marker = None
@@ -612,7 +638,7 @@ async def add_repo_github(repo_full_name: str = Form(...), folder_name: str = Fo
 
 
 @app.post("/api/cleanup-branches/{folder:path}", response_class=JSONResponse, dependencies=[Depends(_check_auth)])
-async def cleanup_branches(folder: str):
+def cleanup_branches(folder: str):
     """Remove all local branches except the currently active one"""
     repo_path = _repo_path(folder)
     try:

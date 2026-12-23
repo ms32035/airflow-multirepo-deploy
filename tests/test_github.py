@@ -31,7 +31,7 @@ def test_token_cache_expiry_buffer(token_cache, monkeypatch):
 def test_installation_token_is_requested_once(github_app, monkeypatch):
     calls = []
 
-    def fake_post(url, headers):
+    def fake_post(url, headers, timeout):
         calls.append(url)
         return FakeResponse(201, {"token": "tok", "expires_at": "2999-01-01T00:00:00Z"})
 
@@ -45,7 +45,7 @@ def test_installation_token_is_requested_once(github_app, monkeypatch):
 
 def test_installation_token_failure(github_app, monkeypatch):
     monkeypatch.setattr(plugin.jwt, "encode", lambda payload, key, algorithm: "signed")
-    monkeypatch.setattr(plugin.requests, "post", lambda url, headers: FakeResponse(401, "nope"))
+    monkeypatch.setattr(plugin.requests, "post", lambda url, headers, timeout: FakeResponse(401, "nope"))
 
     with pytest.raises(RuntimeError, match="status 401"):
         plugin._get_github_app_token()
@@ -64,7 +64,7 @@ def test_github_available(client, github_app, monkeypatch, app_id, available):
 def test_github_list_paginates_and_hides_cloned(client, demo, token_cache, monkeypatch):
     token_cache.set("tok", 2**40)
 
-    def fake_get(url, headers, params):
+    def fake_get(url, headers, params, timeout):
         name = {1: "demo", 2: "other"}[params["page"]]
         repo = {"name": name, "full_name": f"org/{name}", "clone_url": "url", "description": None}
         return FakeResponse(200, {"total_count": 2, "repositories": [repo]})
@@ -79,7 +79,7 @@ def test_github_list_paginates_and_hides_cloned(client, demo, token_cache, monke
 
 def test_github_list_passes_through_api_errors(client, dags, token_cache, monkeypatch):
     token_cache.set("tok", 2**40)
-    monkeypatch.setattr(plugin.requests, "get", lambda url, headers, params: FakeResponse(403, "denied"))
+    monkeypatch.setattr(plugin.requests, "get", lambda url, headers, params, timeout: FakeResponse(403, "denied"))
 
     assert client.get("/api/repos/github-list").status_code == 403
 
